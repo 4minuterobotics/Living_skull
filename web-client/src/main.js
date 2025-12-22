@@ -35,6 +35,10 @@ let makingOffer = false;
 let ignoreOffer = false;
 let isPolite = true; // will be determined once we know peer IDs
 
+// Add after existing let declarations
+let localAudioEl = null; // will be created when we get mic
+let localMonitor = false; // set true if you want to hear your mic locally
+
 // Signaling URL (set via Vite env)
 const SIGNALING_URL = import.meta.env.VITE_SIGNALING_URL;
 
@@ -153,11 +157,24 @@ function createPeerConnection() {
 	};
 
 	pc.ontrack = (event) => {
-		log('ontrack', event.track?.kind);
+		log('ontrack()', event.track?.kind);
+
 		const [remoteStream] = event.streams;
 		if (remoteStream) {
 			remoteAudio.srcObject = remoteStream;
-			setStatus('🔊 Remote audio attached');
+
+			// Some browsers require a user gesture to allow audio playback.
+			// Try to play explicitly and catch failures.
+			(async () => {
+				try {
+					await remoteAudio.play();
+					setStatus('🔊 Remote audio attached');
+				} catch (err) {
+					// If autoplay is blocked, UI needs a user gesture (click) to enable audio.
+					console.warn('remoteAudio.play() failed (autoplay blocked). Provide a user gesture to enable audio.', err);
+					setStatus('Remote audio attached (click to enable playback)');
+				}
+			})();
 		}
 	};
 
@@ -197,11 +214,37 @@ function createPeerConnection() {
  */
 async function getMicStream() {
 	if (localStream) return localStream;
+
 	log('getUserMedia(audio) start');
-	localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+
+	// Request echo cancellation / noise suppression to reduce feedback when monitoring
+	localStream = await navigator.mediaDevices.getUserMedia({
+		audio: {
+			echoCancellation: true,
+			noiseSuppression: true,
+			// You can also set sampleRate / channelCount if needed
+		},
+		video: false,
+	});
 	micTrack = localStream.getAudioTracks()[0];
+
+	// Start muted for push-to-talk
 	micTrack.enabled = false;
-	log('getUserMedia success', { label: micTrack.label });
+
+	// Create a local audio element for optional monitoring (do not auto-attach to DOM)
+	// We'll control its muted state from the PTT handlers.
+	if (!localAudioEl) {
+		localAudioEl = document.createElement('audio');
+		localAudioEl.autoplay = true;
+		localAudioEl.playsInline = true;
+		localAudioEl.muted = !localMonitor; // start muted unless localMonitor true
+		localAudioEl.srcObject = localStream;
+		// If you want visible UI, append localAudioEl to the page; otherwise it's hidden
+		// document.body.appendChild(localAudioEl);
+	}
+
+	log('getUserMedia(audio) success', { trackLabel: micTrack.label });
+
 	return localStream;
 }
 
@@ -209,11 +252,23 @@ function pushToTalkOn() {
 	if (!micTrack) return;
 	micTrack.enabled = true;
 	setStatus('🎙️ PTT: talking');
+
+	// If local monitor requested, unmute local audio element (this is a user gesture)
+	if (localAudioEl) {
+		localAudioEl.muted = false;
+		// ensure playback
+		localAudioEl.play().catch((e) => console.warn('localAudioEl.play() failed', e));
+	}
 }
+
 function pushToTalkOff() {
 	if (!micTrack) return;
 	micTrack.enabled = false;
 	setStatus('🤫 PTT: silent');
+
+	if (localAudioEl) {
+		localAudioEl.muted = true;
+	}
 }
 
 /**
