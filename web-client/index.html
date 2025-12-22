@@ -1,0 +1,48 @@
+<!-- <!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/vite.svg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>web-client</title>
+  </head>
+  <body>
+    <div id="app"></div>
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html> -->
+
+<!DOCTYPE html>
+<html lang="en">
+	<head>
+		<meta charset="UTF-8" />
+		<meta name="viewport" content="width=device-width,initial-scale=1.0" />
+		<title>Skull RTC Test</title>
+	</head>
+	<body>
+		<div style="max-width: 900px; margin: 24px auto; font-family: system-ui">
+			<h1>Skull WebRTC Test</h1>
+
+			<label>
+				Room:
+				<input id="roomInput" value="skull-01" />
+			</label>
+			<button id="connectBtn">Connect Signaling</button>
+
+			<hr />
+
+			<p><b>Status:</b> <span id="status">idle</span></p>
+
+			<button id="callBtn" disabled>Start Call</button>
+
+			<button id="pttBtn" disabled>Hold to Talk</button>
+
+			<hr />
+
+			<h3>Remote Audio</h3>
+			<audio id="remoteAudio" autoplay controls></audio>
+		</div>
+
+		<script type="module" src="/src/main.js"></script>
+	</body>
+</html>
