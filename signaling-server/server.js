@@ -5,7 +5,7 @@
  * What it does:
  * - Accepts WebSocket connections from peers (browser, ESP, etc.)
  * - Lets each peer "join" a named room
- * - Relays WebRTC signaling messages (offer/answer/ice) to others in the same room
+ * - Relays WebRTC signaling messages (offer/answer/ice) to specific peers in the same room (no broadcast)
  *
  * IMPORTANT: This server does NOT transmit audio/video.
  * It only helps peers exchange setup messages so WebRTC can connect directly peer-to-peer (or via TURN).
@@ -65,19 +65,19 @@ wss.on('connection', (ws) => {
 	// Track the room this socket joined (if any)
 	ws.roomName = null;
 
-	// Optional: give each socket a simple ID (for debugging)
+	// Optional: give each socket a simple ID (for debugging + routing)
 	ws.peerId = crypto.randomUUID();
 
 	// Tell the client its ID (debug-friendly)
 	sendJSON(ws, { type: 'welcome', peerId: ws.peerId });
 
 	/**
-	 * MESSAGE HANDLING (this is where execution order matters):
+	 * MESSAGE HANDLING:
 	 * The client will send JSON messages like:
 	 * - { type: "join", room: "skull-01" }
-	 * - { type: "offer", room: "skull-01", sdp: {...} }
-	 * - { type: "answer", room: "skull-01", sdp: {...} }
-	 * - { type: "ice", room: "skull-01", candidate: {...} }
+	 * - { type: "offer", room: "skull-01", sdp: {...}, to: "<peerId>" }
+	 * - { type: "answer", room: "skull-01", sdp: {...}, to: "<peerId>" }
+	 * - { type: "ice", room: "skull-01", candidate: {...}, to: "<peerId>" }
 	 */
 	ws.on('message', (data) => {
 		// Convert message data into a string
@@ -117,6 +117,12 @@ wss.on('connection', (ws) => {
 			// Tell this socket it successfully joined
 			sendJSON(ws, { type: 'joined', room: roomName, peerId: ws.peerId });
 
+			// Send the joining client a list of existing peerIds in the room (so it can target one)
+			const peers = Array.from(rooms.get(roomName))
+				.filter((s) => s !== ws)
+				.map((s) => s.peerId);
+			sendJSON(ws, { type: 'peers', peers });
+
 			// Notify others in the room that a new peer arrived
 			for (const other of rooms.get(roomName)) {
 				if (other !== ws) {
@@ -136,8 +142,7 @@ wss.on('connection', (ws) => {
 			return;
 		}
 
-		// Relay signaling messages to everyone else in the room
-		// (We don't want to send it back to the sender.)
+		// Relay signaling messages to others in the room
 		const set = rooms.get(roomName);
 		if (!set) return;
 
@@ -145,15 +150,30 @@ wss.on('connection', (ws) => {
 		const allowed = new Set(['offer', 'answer', 'ice']);
 		if (!allowed.has(msg.type)) return;
 
-		// Add sender ID to the message so receivers know who sent it (debugging + multi-peer)
-		const relay = { ...msg, from: ws.peerId };
+		// Build relay payload (include `from`)
+		const relay = { type: msg.type, from: ws.peerId };
+		if (msg.type === 'offer' || msg.type === 'answer') relay.sdp = msg.sdp;
+		if (msg.type === 'ice') relay.candidate = msg.candidate;
 
-		// Send to others in the same room
-		for (const other of set) {
-			if (other !== ws) {
-				sendJSON(other, relay);
+		// If a target peerId was provided, send only to that peer (no broadcast)
+		if (msg.to) {
+			let found = false;
+			for (const other of set) {
+				if (other.peerId === msg.to) {
+					sendJSON(other, relay);
+					found = true;
+					break;
+				}
 			}
+			// If target not found, optionally notify sender
+			if (!found) {
+				sendJSON(ws, { type: 'error', message: `target peer ${msg.to} not found in room` });
+			}
+			return;
 		}
+
+		// No `to` field -> IGNORE to avoid broadcast. You can change this to broadcast if you truly want it.
+		sendJSON(ws, { type: 'error', message: 'no target (to) specified; message ignored to avoid broadcast' });
 	});
 
 	/**

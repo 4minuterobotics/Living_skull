@@ -6,7 +6,9 @@
  * - Creating a WebRTC connection
  * - Push-to-talk: capture mic audio only while button is held
  *
- * Heavily commented in execution order.
+ * This version implements the "Perfect Negotiation" pattern and
+ * avoids trying to create an offer while the PC is in a
+ * non-stable state (prevents have-remote-offer errors).
  */
 
 const statusEl = document.getElementById('status');
@@ -16,58 +18,66 @@ const callBtn = document.getElementById('callBtn');
 const pttBtn = document.getElementById('pttBtn');
 const remoteAudio = document.getElementById('remoteAudio');
 
-// 1) Variables that will be created as the app runs
-let ws = null; // WebSocket connection to signaling server
-let roomName = null; // The room we join
-let peerConnection = null; // RTCPeerConnection (the WebRTC “engine”)
-let localStream = null; // MediaStream from getUserMedia (microphone)
-let micTrack = null; // The audio track used for push-to-talk
+// Runtime state
+let ws = null;
+let roomName = null;
+let peerConnection = null;
+let localStream = null;
+let micTrack = null;
 
-// 1.5) Perfect Negotiation flags (prevents offer-collision bugs)
-let makingOffer = false; // true while we are creating/sending an offer
-let ignoreOffer = false; // used by the "impolite" peer during collisions
-let isPolite = true; // choose who is polite (browser usually polite; ESP can be impolite)
+let myPeerId = null;
+const remotePeers = new Set();
+let targetPeerId = null;
+let pendingIceCandidates = [];
 
-// 2) Render WebSocket URL (use wss:// in production)
+// Perfect negotiation flags
+let makingOffer = false;
+let ignoreOffer = false;
+let isPolite = true; // will be determined once we know peer IDs
+
+// Signaling URL (set via Vite env)
 const SIGNALING_URL = import.meta.env.VITE_SIGNALING_URL;
 
-// 3) A helper to set status text (keep this for major human-friendly states)
+// Helpers
 function setStatus(text) {
 	statusEl.textContent = text;
 }
-
-// 3.1) A helper logger to keep your execution order readable
 function log(...args) {
 	console.log('[RTC]', ...args);
 }
-
-// 4) Send JSON over WebSocket (no send if not open)
 function wsSend(obj) {
 	if (!ws || ws.readyState !== WebSocket.OPEN) return;
 	ws.send(JSON.stringify(obj));
 }
+function flushPendingIce(toPeerId) {
+	if (!toPeerId || pendingIceCandidates.length === 0) return;
+	for (const candidate of pendingIceCandidates) {
+		wsSend({
+			type: 'ice',
+			to: toPeerId,
+			room: roomName,
+			candidate,
+		});
+	}
+	pendingIceCandidates = [];
+}
 
-// 4.5) Cleanup PeerConnection when peer leaves / disconnects / fails
+/**
+ * Clean up PC
+ */
 function cleanupPeerConnection({ stopLocalMic = false } = {}) {
 	log('cleanupPeerConnection()', { stopLocalMic });
 
-	// If we have a PeerConnection, remove handlers and close it
 	if (peerConnection) {
 		peerConnection.ontrack = null;
 		peerConnection.onicecandidate = null;
-
-		// If you used addEventListener, no need to null those handlers;
-		// closing the PC is enough. We'll still close it to fully reset.
+		peerConnection.ondatachannel = null;
 		peerConnection.close();
 		peerConnection = null;
 	}
 
-	// Stop remote audio playback in the browser
 	remoteAudio.srcObject = null;
 
-	// OPTIONAL: stop mic entirely (hard reset)
-	// - Useful if you want to “fully reset” the call state.
-	// - Downside: next call will re-request mic capture (but usually not permission).
 	if (stopLocalMic && localStream) {
 		localStream.getTracks().forEach((t) => t.stop());
 		localStream = null;
@@ -78,8 +88,7 @@ function cleanupPeerConnection({ stopLocalMic = false } = {}) {
 }
 
 /**
- * 5) Create a new RTCPeerConnection.
- * This is the core WebRTC object in the browser.
+ * Create RTCPeerConnection with Perfect Negotiation handling built-in
  */
 function createPeerConnection() {
 	log('createPeerConnection()');
@@ -88,46 +97,63 @@ function createPeerConnection() {
 		iceServers: [{ urls: 'stun:stun.l.google.com:19302' }],
 	});
 
-	// 5.0) If the connection needs renegotiation (tracks added/removed, etc.)
-	// This fires AFTER a track is added, and tells us “you should generate a new offer”.
+	// Negotiationneeded -> create offer and send to target (if known)
 	pc.addEventListener('negotiationneeded', async () => {
-		log('negotiationneeded');
+		log('negotiationneeded fired');
+
+		// GUARD: Don't try to create an offer if we are already creating one
+		// or the signaling state is not stable (e.g., have-remote-offer).
+		// This prevents "Failed to set local offer sdp: Called in wrong state: have-remote-offer".
+		if (makingOffer || pc.signalingState !== 'stable') {
+			log('Skipping negotiationneeded: makingOffer=', makingOffer, 'signalingState=', pc.signalingState);
+			return;
+		}
 
 		try {
-			makingOffer = true; // mark: we are in the middle of offer creation
+			makingOffer = true;
 			const offer = await pc.createOffer();
 			await pc.setLocalDescription(offer);
 
-			// Send offer to the other peer
-			wsSend({
-				type: 'offer',
-				room: roomName,
-				sdp: pc.localDescription,
-			});
-
-			log('offer sent (negotiationneeded)');
+			// Only send offer if we have a target peer
+			if (!targetPeerId) {
+				console.warn('No targetPeerId available; not sending offer');
+				setStatus('❌ No remote peer - cannot offer');
+			} else {
+				wsSend({
+					type: 'offer',
+					to: targetPeerId,
+					room: roomName,
+					sdp: pc.localDescription,
+				});
+				log('offer sent to', targetPeerId);
+			}
 		} catch (err) {
-			console.error(err);
-			setStatus('❌ offer failed');
+			// It's possible setLocalDescription fails if state changed between checks;
+			// guard above reduces this, but we still catch to avoid uncaught exceptions.
+			console.error('negotiationneeded -> error during offer creation/setLocalDescription', err);
 		} finally {
-			makingOffer = false; // mark: done creating offer
+			makingOffer = false;
 		}
 	});
 
-	// 5.1) ICE candidate event
-	pc.onicecandidate = (event) => {
-		if (!event.candidate) return;
-
-		wsSend({
-			type: 'ice',
-			room: roomName,
-			candidate: event.candidate,
-		});
+	// ICE candidate handling (buffer until we have target)
+	pc.onicecandidate = (e) => {
+		if (!e.candidate) return;
+		if (targetPeerId) {
+			wsSend({
+				type: 'ice',
+				to: targetPeerId,
+				room: roomName,
+				candidate: e.candidate,
+			});
+		} else {
+			pendingIceCandidates.push(e.candidate);
+			log('Buffered ICE candidate (no target yet)');
+		}
 	};
 
 	pc.ontrack = (event) => {
-		log('ontrack()', event.track?.kind);
-
+		log('ontrack', event.track?.kind);
 		const [remoteStream] = event.streams;
 		if (remoteStream) {
 			remoteAudio.srcObject = remoteStream;
@@ -135,113 +161,55 @@ function createPeerConnection() {
 		}
 	};
 
-	/**
-	 * IMPORTANT FIX:
-	 * You were overwriting pc.onconnectionstatechange by assigning it twice.
-	 * Use addEventListener so you can have multiple handlers safely.
-	 */
+	// Data channel creation (optional)
+	const controlChannel = pc.createDataChannel('control');
+	controlChannel.onopen = () => log('DataChannel open');
+	controlChannel.onmessage = (e) => log('DataChannel msg', e.data);
 
-	// 5.3) High-level PeerConnection state changes
-	pc.addEventListener('connectionstatechange', () => {
-		log('connectionState =', pc.connectionState);
-
-		if (pc.connectionState === 'connected') {
-			setStatus('✅ WebRTC connected');
-		}
-
-		// disconnected can be temporary; failed is more definitive
-		if (pc.connectionState === 'failed') {
-			setStatus('❌ WebRTC failed (TURN may be needed)');
-			cleanupPeerConnection(); // soft reset by default
-		}
-
-		if (pc.connectionState === 'disconnected') {
-			setStatus('⚠️ WebRTC disconnected (may recover)');
-			// You can choose to wait instead of cleaning immediately
-			// cleanupPeerConnection();
-		}
-	});
-
-	// 5.4) ICE connection state (NAT traversal status)
-	pc.addEventListener('iceconnectionstatechange', () => {
-		log('iceConnectionState =', pc.iceConnectionState);
-
-		if (pc.iceConnectionState === 'failed') {
-			setStatus('❌ ICE failed (TURN may be required)');
-		}
-
-		if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
-			// Don’t spam status; this is still useful as a milestone
-			setStatus('✅ ICE connected (path found)');
-		}
-	});
-
-	// 5.5) ICE gathering state (local candidate collection)
-	pc.addEventListener('icegatheringstatechange', () => {
-		log('iceGatheringState =', pc.iceGatheringState);
-	});
-
-	// 5.6) DataChannel (future: servo commands, joystick, button hold states, etc.)
-	// If THIS side creates it, the other side receives it in pc.ondatachannel.
-	// For now we create it so you can test "ping" messages.
-	let controlChannel = null;
-
-	// Create outgoing channel
-	controlChannel = pc.createDataChannel('control');
-
-	// DataChannel open = WebRTC path ready for control messages
-	controlChannel.onopen = () => {
-		log('DataChannel open');
-	};
-
-	controlChannel.onmessage = (e) => {
-		log('DataChannel message:', e.data);
-	};
-
-	// If the remote side creates a channel instead, you'll receive it here:
-	pc.ondatachannel = (event) => {
-		log('Received DataChannel:', event.channel.label);
-		const ch = event.channel;
-
+	pc.ondatachannel = (ev) => {
+		log('Received datachannel', ev.channel.label);
+		const ch = ev.channel;
 		ch.onopen = () => log('Remote DataChannel open');
-		ch.onmessage = (e) => log('Remote DataChannel message:', e.data);
+		ch.onmessage = (e) => log('Remote DataChannel message', e.data);
 	};
+
+	// Connection state handlers
+	pc.addEventListener('connectionstatechange', () => {
+		log('connectionState', pc.connectionState);
+		if (pc.connectionState === 'connected') setStatus('✅ WebRTC connected');
+		if (pc.connectionState === 'failed') {
+			setStatus('❌ WebRTC failed');
+			cleanupPeerConnection();
+		}
+	});
+
+	pc.addEventListener('iceconnectionstatechange', () => {
+		log('iceConnectionState', pc.iceConnectionState);
+		if (pc.iceConnectionState === 'failed') setStatus('❌ ICE failed');
+		if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') setStatus('✅ ICE connected');
+	});
 
 	return pc;
 }
 
 /**
- * 6) Acquire microphone stream.
- * Must be called from a user gesture (button press) or it may fail.
+ * Acquire microphone stream
  */
 async function getMicStream() {
 	if (localStream) return localStream;
-
 	log('getUserMedia(audio) start');
-
 	localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
 	micTrack = localStream.getAudioTracks()[0];
-
-	// Start muted for push-to-talk
 	micTrack.enabled = false;
-
-	log('getUserMedia(audio) success', { trackLabel: micTrack.label });
-
+	log('getUserMedia success', { label: micTrack.label });
 	return localStream;
 }
 
-/**
- * 7) Push-to-talk ON
- */
 function pushToTalkOn() {
 	if (!micTrack) return;
 	micTrack.enabled = true;
 	setStatus('🎙️ PTT: talking');
 }
-
-/**
- * 8) Push-to-talk OFF
- */
 function pushToTalkOff() {
 	if (!micTrack) return;
 	micTrack.enabled = false;
@@ -249,198 +217,259 @@ function pushToTalkOff() {
 }
 
 /**
- * 9) Start a call (create offer)
+ * Start Call: attach mic and let negotiationneeded fire
  */
 async function startCall() {
 	setStatus('starting call...');
 	log('startCall()');
+	if (!peerConnection) peerConnection = createPeerConnection();
 
-	// Create PC if missing
-	if (!peerConnection) {
-		peerConnection = createPeerConnection();
-	}
-
-	// Get mic stream (user gesture required)
 	const stream = await getMicStream();
 
-	// Add tracks only if not already added
 	const alreadySendingAudio = peerConnection.getSenders().some((s) => s.track && s.track.kind === 'audio');
 	if (!alreadySendingAudio) {
 		stream.getTracks().forEach((track) => {
 			peerConnection.addTrack(track, stream);
-			log('addTrack()', track.kind);
+			log('addTrack', track.kind);
 		});
 	}
 
-	// No offer creation here.
-	// Adding the track triggers negotiationneeded -> that sends offer.
 	setStatus('tracks ready; negotiating...');
 }
 
 /**
- * 10) Handle incoming offer (create answer)
+ * Handle incoming offer with Perfect Negotiation flow
  */
 async function handleOffer(msg) {
-	log('handleOffer()');
+	log('handleOffer from', msg.from);
 
-	// msg.sdp is an RTCSessionDescriptionInit
+	// Ensure we have a PC
+	if (!peerConnection) peerConnection = createPeerConnection();
+
 	const offerDesc = msg.sdp;
 
-	// Offer collision happens if:
-	// - we are making an offer AND
-	// - we are not stable (mid-negotiation)
-	const offerCollision = offerDesc.type === 'offer' && (makingOffer || (peerConnection && peerConnection.signalingState !== 'stable'));
-
-	// If we are the "impolite" peer, we ignore offers during collisions
+	// Collision detection
+	const offerCollision = makingOffer || peerConnection.signalingState !== 'stable';
 	ignoreOffer = !isPolite && offerCollision;
 	if (ignoreOffer) {
-		log('Ignoring offer due to collision (impolite mode)');
+		log('Ignoring offer due to collision (impolite)');
 		return;
 	}
 
-	setStatus('received offer; creating answer...');
+	try {
+		if (offerCollision && isPolite) {
+			// If polite and collision, rollback our local description to accept the incoming offer
+			log('Offer collision but polite -> rollback local description first');
+			await peerConnection.setLocalDescription({ type: 'rollback' });
+		}
 
-	if (!peerConnection) {
-		peerConnection = createPeerConnection();
-	}
+		// Apply remote offer
+		await peerConnection.setRemoteDescription(offerDesc);
 
-	// If we were mid-negotiation and a new offer arrives,
-	// polite peers will roll back and accept the new offer.
-	if (offerCollision) {
-		log('Polite collision handling: rollback');
-		await peerConnection.setLocalDescription({ type: 'rollback' });
-	}
+		// Ensure local mic tracks are present
+		const stream = await getMicStream();
+		const alreadySendingAudio = peerConnection.getSenders().some((s) => s.track && s.track.kind === 'audio');
+		if (!alreadySendingAudio) {
+			stream.getTracks().forEach((track) => {
+				peerConnection.addTrack(track, stream);
+				log('addTrack', track.kind);
+			});
+		}
 
-	// Apply remote offer
-	await peerConnection.setRemoteDescription(offerDesc);
+		// Create and send answer targeted back to the offerer
+		const answer = await peerConnection.createAnswer();
+		await peerConnection.setLocalDescription(answer);
 
-	// Ensure we have local mic tracks added (only add once)
-	const stream = await getMicStream();
+		// Set target and flush ICE buffer (so our buffered candidates reach caller)
+		targetPeerId = msg.from;
+		flushPendingIce(targetPeerId);
 
-	// Avoid adding duplicate tracks on re-offers:
-	const alreadySendingAudio = peerConnection.getSenders().some((s) => s.track && s.track.kind === 'audio');
-	if (!alreadySendingAudio) {
-		stream.getTracks().forEach((track) => {
-			peerConnection.addTrack(track, stream);
-			log('addTrack()', track.kind);
+		wsSend({
+			type: 'answer',
+			to: msg.from,
+			room: roomName,
+			sdp: peerConnection.localDescription,
 		});
+
+		setStatus('answer sent; connecting...');
+		log('answer sent to', msg.from);
+	} catch (err) {
+		console.error('Error handling offer', err);
 	}
-
-	// Create + set answer
-	const answer = await peerConnection.createAnswer();
-	await peerConnection.setLocalDescription(answer);
-
-	wsSend({
-		type: 'answer',
-		room: roomName,
-		sdp: peerConnection.localDescription,
-	});
-
-	setStatus('answer sent; connecting...');
-	log('answer sent');
 }
 
 /**
- * 11) Handle incoming answer
+ * Handle incoming answer safely (guard against state errors)
  */
 async function handleAnswer(msg) {
-	log('handleAnswer()');
+	log('handleAnswer from', msg.from);
 
-	if (!peerConnection) return;
+	if (!peerConnection) {
+		console.warn('Received answer but no PeerConnection exists yet.');
+		return;
+	}
 
-	// If we ignored an offer earlier (impolite collision), we might also ignore answer paths
-	if (ignoreOffer) return;
+	// If we ignored an offer earlier, ignore answer paths too
+	if (ignoreOffer) {
+		log('Ignoring answer (we previously ignored an offer)');
+		return;
+	}
 
-	setStatus('received answer; finishing setup...');
-	await peerConnection.setRemoteDescription(msg.sdp);
-	setStatus('connected (ICE negotiating)...');
+	// If we are already stable, the answer is likely duplicate/out-of-order
+	if (peerConnection.signalingState === 'stable') {
+		console.warn('Received answer while signalingState is stable — ignoring to avoid InvalidStateError');
+		return;
+	}
+
+	// Ensure target and flush ICE candidates before applying answer
+	targetPeerId = msg.from;
+	flushPendingIce(targetPeerId);
+
+	try {
+		await peerConnection.setRemoteDescription(msg.sdp);
+		setStatus('connected (ICE negotiating)...');
+		log('setRemoteDescription(answer) succeeded');
+	} catch (err) {
+		console.error('Failed to setRemoteDescription(answer)', err, 'signalingState=', peerConnection.signalingState);
+	}
 }
 
 /**
- * 12) Handle incoming ICE candidate
+ * Handle incoming ICE candidate
  */
 async function handleIce(msg) {
-	if (!peerConnection) return;
-	await peerConnection.addIceCandidate(msg.candidate);
-	log('addIceCandidate()');
+	log('handleIce from', msg.from);
+	if (!peerConnection) {
+		// Buffer in case PC isn't created yet
+		pendingIceCandidates.push(msg.candidate);
+		log('Buffered ICE candidate because PC missing');
+		return;
+	}
+	try {
+		await peerConnection.addIceCandidate(msg.candidate);
+		log('addIceCandidate succeeded');
+	} catch (err) {
+		console.error('Failed to add ICE candidate', err);
+	}
 }
 
 /**
- * 13) Connect to signaling and join room
+ * Connect to signaling server and join room
  */
 function connectSignaling() {
 	roomName = roomInput.value.trim();
-
 	if (!roomName) {
 		alert('Enter a room name');
 		return;
 	}
 
 	setStatus('connecting signaling...');
-	log('connectSignaling()', SIGNALING_URL, roomName);
+	log('connectSignaling', SIGNALING_URL, roomName);
 
 	ws = new WebSocket(SIGNALING_URL);
 
 	ws.onopen = () => {
 		setStatus('signaling connected; joining room...');
 		log('ws open -> join');
-
 		wsSend({ type: 'join', room: roomName });
-
 		callBtn.disabled = false;
 	};
 
 	ws.onmessage = async (event) => {
 		const msg = JSON.parse(event.data);
-		log('ws message', msg.type);
+		log('ws message', msg.type, msg);
 
+		// Assign myPeerId from welcome/joined
+		if (msg.type === 'welcome') {
+			myPeerId = msg.peerId;
+			log('myPeerId =', myPeerId);
+			return;
+		}
 		if (msg.type === 'joined') {
 			setStatus(`joined room: ${msg.room}`);
 			pttBtn.disabled = false;
+			if (!myPeerId && msg.peerId) myPeerId = msg.peerId;
 			return;
 		}
 
+		// Peers list (on join)
+		if (msg.type === 'peers') {
+			remotePeers.clear();
+			for (const p of msg.peers || []) remotePeers.add(p);
+			// select first remote peer as target (simple default)
+			if (remotePeers.size > 0 && !targetPeerId) {
+				targetPeerId = Array.from(remotePeers)[0];
+				log('selected targetPeerId', targetPeerId);
+				// Determine politeness deterministically: lower peerId is polite
+				if (myPeerId && targetPeerId) isPolite = myPeerId < targetPeerId;
+				flushPendingIce(targetPeerId);
+			}
+			return;
+		}
+
+		// New peer joined
+		if (msg.type === 'peer-joined') {
+			log('peer joined', msg.peerId);
+			remotePeers.add(msg.peerId);
+			if (!targetPeerId) {
+				targetPeerId = msg.peerId;
+				log('selected targetPeerId', targetPeerId);
+				if (myPeerId && targetPeerId) isPolite = myPeerId < targetPeerId;
+				flushPendingIce(targetPeerId);
+			}
+			return;
+		}
+
+		// Peer left
+		if (msg.type === 'peer-left') {
+			log('peer left', msg.peerId);
+			remotePeers.delete(msg.peerId);
+			if (targetPeerId === msg.peerId) {
+				targetPeerId = remotePeers.size > 0 ? Array.from(remotePeers)[0] : null;
+				log('new targetPeerId', targetPeerId);
+				if (targetPeerId) flushPendingIce(targetPeerId);
+			}
+			setStatus('❌ Peer disconnected');
+			cleanupPeerConnection();
+			return;
+		}
+
+		// Signaling messages
 		if (msg.type === 'offer') {
 			await handleOffer(msg);
 			return;
 		}
-
 		if (msg.type === 'answer') {
 			await handleAnswer(msg);
 			return;
 		}
-
 		if (msg.type === 'ice') {
 			await handleIce(msg);
 			return;
 		}
 
-		if (msg.type === 'peer-left') {
-			setStatus('❌ Peer disconnected');
-			cleanupPeerConnection(); // soft reset
-			return;
+		// errors / unknowns
+		if (msg.type === 'error') {
+			console.warn('Signaling server error:', msg.message);
 		}
 	};
 
 	ws.onclose = () => {
 		setStatus('signaling disconnected');
 		log('ws closed');
-
 		callBtn.disabled = true;
 		pttBtn.disabled = true;
-
-		// If you want: also clean up RTC when signaling drops
 		cleanupPeerConnection();
 	};
 
-	ws.onerror = () => {
+	ws.onerror = (e) => {
 		setStatus('signaling error');
-		log('ws error');
+		log('ws error', e);
 	};
 }
 
 /**
- * 14) UI events
+ * UI bindings
  */
 connectBtn.onclick = () => connectSignaling();
 callBtn.onclick = () => startCall();
