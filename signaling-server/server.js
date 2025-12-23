@@ -1,44 +1,46 @@
 /**
- * server.js
- * A tiny WebSocket signaling server for WebRTC.
+ * server.js (Render-ready)
  *
- * What it does:
- * - Accepts WebSocket connections from peers (browser, ESP, etc.)
- * - Lets each peer "join" a named room
- * - Relays WebRTC signaling messages (offer/answer/ice) to specific peers in the same room (no broadcast)
- *
- * IMPORTANT: This server does NOT transmit audio/video.
- * It only helps peers exchange setup messages so WebRTC can connect directly peer-to-peer (or via TURN).
+ * Changes vs your version:
+ * 1) Explicit crypto import (safe across Node versions / environments)
+ * 2) Heartbeat ping/pong so dead connections get cleaned up behind proxies
+ * 3) Graceful shutdown on SIGTERM (Render sends this on deploy/restart)
+ * 4) Slightly stricter/safer message handling
  */
 
-import http from 'http'; // Node’s HTTP server (needed as the base for WebSockets)
-import { WebSocketServer } from 'ws'; // The 'ws' library creates a WebSocket server
+import http from 'http'; // HTTP server used as the upgrade base for WebSockets
+import crypto from 'crypto'; // Explicit import so randomUUID works reliably
+import { WebSocketServer } from 'ws'; // WebSocket server implementation
 
-// Render (and most hosts) provide PORT via environment variables.
-// If PORT isn't set (local dev), default to 3000.
+// Render provides PORT. Default 3000 for local dev.
 const PORT = process.env.PORT || 3000;
 
-// Create an HTTP server.
-// We don't really serve pages here — we just need an HTTP server to "upgrade" to WebSockets.
+/**
+ * HTTP server:
+ * Render health checks can hit this.
+ * You don't need Express here; keep it lightweight.
+ */
 const httpServer = http.createServer((req, res) => {
-	// Basic health check endpoint (useful for Render)
+	// Simple health check response
 	res.writeHead(200, { 'Content-Type': 'text/plain' });
 	res.end('signaling server ok\n');
 });
 
-// Create a WebSocket server that listens on top of the HTTP server.
+/**
+ * WebSocket server on top of our HTTP server.
+ * NOTE: We don't set a path here; you can if you want (e.g. { path: "/signal" }).
+ */
 const wss = new WebSocketServer({ server: httpServer });
 
 /**
- * rooms is a Map:
- * key   = roomName (string)
+ * rooms:
+ * key   = room name string
  * value = Set of WebSocket connections currently in that room
  */
 const rooms = new Map();
 
 /**
- * Helper: safely JSON.parse incoming messages.
- * If parsing fails, return null.
+ * Safely parse JSON. Return null if invalid.
  */
 function safeParseJSON(text) {
 	try {
@@ -49,7 +51,7 @@ function safeParseJSON(text) {
 }
 
 /**
- * Helper: send JSON to a socket if it's open.
+ * Send JSON if socket is open.
  */
 function sendJSON(ws, obj) {
 	if (ws.readyState === ws.OPEN) {
@@ -58,91 +60,96 @@ function sendJSON(ws, obj) {
 }
 
 /**
- * When a new client connects:
- * - ws is the socket for that client
+ * HEARTBEAT:
+ * Render/load balancers/proxies can leave "half-open" sockets.
+ * This keeps your room sets from filling with zombie connections.
+ *
+ * Execution:
+ * - Every 30s, ping each socket
+ * - If we didn't get a pong from last interval, terminate it
  */
-wss.on('connection', (ws) => {
-	// Track the room this socket joined (if any)
-	ws.roomName = null;
+function heartbeat() {
+	this.isAlive = true;
+}
 
-	// Optional: give each socket a simple ID (for debugging + routing)
+wss.on('connection', (ws) => {
+	// Track membership + routing
+	ws.roomName = null;
 	ws.peerId = crypto.randomUUID();
 
-	// Tell the client its ID (debug-friendly)
+	// Mark alive for heartbeat tracking
+	ws.isAlive = true;
+
+	// If client responds to our ping, mark it alive again
+	ws.on('pong', heartbeat);
+
+	// Tell client who they are (useful for targeting)
 	sendJSON(ws, { type: 'welcome', peerId: ws.peerId });
 
 	/**
-	 * MESSAGE HANDLING:
-	 * The client will send JSON messages like:
-	 * - { type: "join", room: "skull-01" }
-	 * - { type: "offer", room: "skull-01", sdp: {...}, to: "<peerId>" }
-	 * - { type: "answer", room: "skull-01", sdp: {...}, to: "<peerId>" }
-	 * - { type: "ice", room: "skull-01", candidate: {...}, to: "<peerId>" }
+	 * MESSAGE FLOW (in the order it matters):
+	 * 1) Client must send { type: "join", room: "skull-01" }
+	 * 2) Then it may send { type: "offer"/"answer"/"ice", to: "<peerId>", ... }
 	 */
 	ws.on('message', (data) => {
-		// Convert message data into a string
+		// Convert raw message -> string
 		const text = data.toString();
 
-		// Parse JSON
+		// Parse JSON safely
 		const msg = safeParseJSON(text);
 
-		// If the client sent invalid JSON, ignore it
+		// Ignore junk
 		if (!msg || typeof msg.type !== 'string') return;
 
-		// Handle JOIN first, because other messages depend on room membership
+		// -------- 1) JOIN --------
 		if (msg.type === 'join') {
-			const roomName = String(msg.room || '');
+			const roomName = String(msg.room || '').trim();
 
-			// If no room name was provided, reject
 			if (!roomName) {
 				sendJSON(ws, { type: 'error', message: 'join requires room' });
 				return;
 			}
 
-			// If the socket was already in a room, remove it from that room first
+			// If already in a room, remove from it
 			if (ws.roomName) {
 				const oldSet = rooms.get(ws.roomName);
 				if (oldSet) oldSet.delete(ws);
 			}
 
-			// Save the new room name on the socket
+			// Save + add to new room
 			ws.roomName = roomName;
 
-			// Create the room set if it doesn't exist yet
 			if (!rooms.has(roomName)) rooms.set(roomName, new Set());
-
-			// Add this socket to the room
 			rooms.get(roomName).add(ws);
 
-			// Tell this socket it successfully joined
+			// Confirm join
 			sendJSON(ws, { type: 'joined', room: roomName, peerId: ws.peerId });
 
-			// Send the joining client a list of existing peerIds in the room (so it can target one)
+			// Send the joining peer the list of existing peers in the room
 			const peers = Array.from(rooms.get(roomName))
 				.filter((s) => s !== ws)
 				.map((s) => s.peerId);
+
 			sendJSON(ws, { type: 'peers', peers });
 
-			// Notify others in the room that a new peer arrived
+			// Notify others that someone joined
 			for (const other of rooms.get(roomName)) {
 				if (other !== ws) {
 					sendJSON(other, { type: 'peer-joined', peerId: ws.peerId });
 				}
 			}
 
-			return; // Done handling join
+			return; // Stop here; join handled.
 		}
 
-		// From here on, we assume the socket is in a room
+		// -------- 2) EVERYTHING ELSE REQUIRES ROOM --------
 		const roomName = ws.roomName;
 
-		// If they haven't joined a room yet, tell them they must join first
 		if (!roomName) {
 			sendJSON(ws, { type: 'error', message: 'must join a room first' });
 			return;
 		}
 
-		// Relay signaling messages to others in the room
 		const set = rooms.get(roomName);
 		if (!set) return;
 
@@ -150,36 +157,43 @@ wss.on('connection', (ws) => {
 		const allowed = new Set(['offer', 'answer', 'ice']);
 		if (!allowed.has(msg.type)) return;
 
-		// Build relay payload (include `from`)
-		const relay = { type: msg.type, from: ws.peerId };
-		if (msg.type === 'offer' || msg.type === 'answer') relay.sdp = msg.sdp;
-		if (msg.type === 'ice') relay.candidate = msg.candidate;
-
-		// If a target peerId was provided, send only to that peer (no broadcast)
-		if (msg.to) {
-			let found = false;
-			for (const other of set) {
-				if (other.peerId === msg.to) {
-					sendJSON(other, relay);
-					found = true;
-					break;
-				}
-			}
-			// If target not found, optionally notify sender
-			if (!found) {
-				sendJSON(ws, { type: 'error', message: `target peer ${msg.to} not found in room` });
-			}
+		// Require a target peerId to avoid broadcast
+		const to = String(msg.to || '').trim();
+		if (!to) {
+			sendJSON(ws, {
+				type: 'error',
+				message: 'no target (to) specified; message ignored to avoid broadcast',
+			});
 			return;
 		}
 
-		// No `to` field -> IGNORE to avoid broadcast. You can change this to broadcast if you truly want it.
-		sendJSON(ws, { type: 'error', message: 'no target (to) specified; message ignored to avoid broadcast' });
+		// Build the relay payload (always include from)
+		const relay = { type: msg.type, from: ws.peerId };
+
+		if (msg.type === 'offer' || msg.type === 'answer') {
+			relay.sdp = msg.sdp;
+		} else if (msg.type === 'ice') {
+			relay.candidate = msg.candidate;
+		}
+
+		// Find the target socket in the same room and forward
+		let found = false;
+		for (const other of set) {
+			if (other.peerId === to) {
+				sendJSON(other, relay);
+				found = true;
+				break;
+			}
+		}
+
+		if (!found) {
+			sendJSON(ws, { type: 'error', message: `target peer ${to} not found in room` });
+		}
 	});
 
 	/**
-	 * When a client disconnects:
-	 * - remove it from its room
-	 * - notify the remaining peers in that room
+	 * CLOSE:
+	 * Remove from room and notify remaining peers.
 	 */
 	ws.on('close', () => {
 		const roomName = ws.roomName;
@@ -188,20 +202,64 @@ wss.on('connection', (ws) => {
 		const set = rooms.get(roomName);
 		if (!set) return;
 
-		// Remove from the set
 		set.delete(ws);
 
-		// Notify others
 		for (const other of set) {
 			sendJSON(other, { type: 'peer-left', peerId: ws.peerId });
 		}
 
-		// If room is empty, delete it
 		if (set.size === 0) rooms.delete(roomName);
 	});
 });
 
-// Start the HTTP server (which also enables WebSockets)
+/**
+ * Heartbeat timer (runs forever while server is up)
+ */
+const interval = setInterval(() => {
+	wss.clients.forEach((ws) => {
+		if (ws.isAlive === false) {
+			// Kill dead socket (will trigger 'close' and cleanup room membership)
+			return ws.terminate();
+		}
+
+		// Mark as dead unless we get a pong back
+		ws.isAlive = false;
+
+		// Ping client; browser and most WS clients auto-respond with pong
+		ws.ping();
+	});
+}, 30_000);
+
+/**
+ * If the WS server closes, stop heartbeat timer.
+ */
+wss.on('close', () => clearInterval(interval));
+
+/**
+ * Graceful shutdown:
+ * Render will send SIGTERM on deploy/restart.
+ * Close server so clients reconnect cleanly.
+ */
+process.on('SIGTERM', () => {
+	console.log('SIGTERM received: shutting down gracefully...');
+
+	// Stop accepting new connections
+	httpServer.close(() => {
+		console.log('HTTP server closed.');
+	});
+
+	// Close all websocket clients
+	wss.clients.forEach((ws) => {
+		try {
+			ws.close(1001, 'Server shutting down');
+		} catch {}
+	});
+
+	// Give a moment for close frames to flush, then exit
+	setTimeout(() => process.exit(0), 1000);
+});
+
+// Start server
 httpServer.listen(PORT, () => {
 	console.log(`Signaling server running on port ${PORT}`);
 });

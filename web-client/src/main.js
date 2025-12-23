@@ -91,6 +91,27 @@ function cleanupPeerConnection({ stopLocalMic = false } = {}) {
 	setStatus('idle (peer gone)');
 }
 
+// helper to request higher audio bitrate for the outbound audio sender
+async function setAudioMaxBitrate(pc, maxBitrateKbps = 64) {
+	// maxBitrateKbps: e.g., 64, 128. Start modest (64 kbps) and increase if network can handle it.
+	const sender = pc.getSenders().find((s) => s.track && s.track.kind === 'audio');
+	if (!sender) {
+		console.warn('No audio sender found to set bitrate');
+		return;
+	}
+	try {
+		const params = sender.getParameters();
+		if (!params.encodings || params.encodings.length === 0) params.encodings = [{}];
+		params.encodings.forEach((enc) => {
+			enc.maxBitrate = maxBitrateKbps * 1000; // set in bps
+		});
+		await sender.setParameters(params);
+		log('Requested audio maxBitrate (kbps) =', maxBitrateKbps);
+	} catch (err) {
+		console.warn('setAudioMaxBitrate failed', err);
+	}
+}
+
 /**
  * Create RTCPeerConnection with Perfect Negotiation handling built-in
  */
@@ -212,38 +233,46 @@ function createPeerConnection() {
 /**
  * Acquire microphone stream
  */
+// Replace your getMicStream() with this
 async function getMicStream() {
 	if (localStream) return localStream;
 
-	log('getUserMedia(audio) start');
+	log('getUserMedia(audio) start (adjusted constraints)');
 
-	// Request echo cancellation / noise suppression to reduce feedback when monitoring
-	localStream = await navigator.mediaDevices.getUserMedia({
+	// Try disabling noiseSuppression and autoGainControl which often muffle audio.
+	// Keep echoCancellation ON only if you need to avoid acoustic feedback when using speakers.
+	// If you use headphones, consider turning echoCancellation OFF for clearer audio.
+	const constraints = {
 		audio: {
-			echoCancellation: true,
-			noiseSuppression: true,
-			// You can also set sampleRate / channelCount if needed
+			echoCancellation: false, // try false if you use headphones; true if you need echo suppression
+			noiseSuppression: false, // often muffles — try false to improve naturalness
+			autoGainControl: false, // avoid automatic gain that squashes dynamics
+			sampleRate: 48000, // preferred sample rate (browser may or may not honor)
+			channelCount: 1,
+			// sampleSize: 16,            // optional
 		},
 		video: false,
-	});
+	};
+
+	localStream = await navigator.mediaDevices.getUserMedia(constraints);
 	micTrack = localStream.getAudioTracks()[0];
 
 	// Start muted for push-to-talk
 	micTrack.enabled = false;
 
-	// Create a local audio element for optional monitoring (do not auto-attach to DOM)
-	// We'll control its muted state from the PTT handlers.
+	// Create a local audio element for optional monitoring (do not auto-attach)
 	if (!localAudioEl) {
 		localAudioEl = document.createElement('audio');
 		localAudioEl.autoplay = true;
 		localAudioEl.playsInline = true;
-		localAudioEl.muted = !localMonitor; // start muted unless localMonitor true
+		localAudioEl.muted = !localMonitor; // use monitor toggle
 		localAudioEl.srcObject = localStream;
-		// If you want visible UI, append localAudioEl to the page; otherwise it's hidden
-		// document.body.appendChild(localAudioEl);
 	}
 
-	log('getUserMedia(audio) success', { trackLabel: micTrack.label });
+	log('getUserMedia(audio) success', {
+		trackLabel: micTrack.label,
+		constraints,
+	});
 
 	return localStream;
 }
@@ -287,6 +316,8 @@ async function startCall() {
 			peerConnection.addTrack(track, stream);
 			log('addTrack', track.kind);
 		});
+		// Request a higher bitrate for audio (try 64 kbps)
+		setAudioMaxBitrate(peerConnection, 64);
 	}
 
 	setStatus('tracks ready; negotiating...');
